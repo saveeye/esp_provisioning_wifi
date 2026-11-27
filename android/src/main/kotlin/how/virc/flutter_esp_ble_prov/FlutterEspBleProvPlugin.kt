@@ -28,6 +28,29 @@ import io.flutter.plugin.common.PluginRegistry
 import org.greenrobot.eventbus.EventBus
 import org.greenrobot.eventbus.Subscribe
 import org.greenrobot.eventbus.ThreadMode
+import java.util.concurrent.atomic.AtomicBoolean
+
+
+/**
+ * Error codes sent to Flutter. The Wi-Fi provisioning codes are matched by saveeye_flutter_sdk,
+ * so do not rename them.
+ */
+object ErrorCodes {
+  const val MISSING_ARGUMENT = "E0"
+  const val WIFI_SCAN_FAILED = "E1"
+  const val BLE_SCAN_FAILED = "SCAN_FAILED"
+  const val PERMISSION_DENIED = "PERMISSION_DENIED"
+  const val NO_ACTIVITY = "NO_ACTIVITY"
+  const val DEVICE_NOT_FOUND = "DEVICE_NOT_FOUND"
+  const val CONNECT_FAILED = "CONNECT_FAILED"
+  const val DEVICE_DISCONNECTED = "DEVICE_DISCONNECTED"
+  const val DISCONNECTED_AFTER_APPLY = "DISCONNECTED_AFTER_APPLY"
+  const val SESSION_FAILED = "SESSION_FAILED"
+  const val AUTH_FAILED = "AUTH_FAILED"
+  const val NETWORK_NOT_FOUND = "NETWORK_NOT_FOUND"
+  const val PROVISION_FAILED = "PROVISION_FAILED"
+  const val UNEXPECTED_ERROR = "UNEXPECTED_ERROR"
+}
 
 
 /**
@@ -51,17 +74,70 @@ class BleConnector(val device: BluetoothDevice, scanResult: ScanResult) {
 
 /**
  * Combined context from a method channel call from the Flutter side.
+ *
+ * Wraps the Flutter [Result] so that it is replied to exactly once, always on the main looper.
+ * Later replies (e.g. a disconnect event after the operation already finished) are dropped.
  */
-class CallContext(val call: MethodCall, val result: Result) {
+class CallContext(val call: MethodCall, private val result: Result) {
+
+  private val logTag = "FlutterEspBleProv"
+  private val replied = AtomicBoolean(false)
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private val cleanups = mutableListOf<() -> Unit>()
+
+  val isReplied: Boolean get() = replied.get()
 
   /**
-   * Extracts an argument's value from the method call, and returns an error condition if it is not
+   * Registers [cleanup] to run on the main looper right before the reply is sent. If the call was
+   * already replied to, the cleanup runs immediately (posted to the main looper).
+   */
+  fun onDone(cleanup: () -> Unit) {
+    val runNow = synchronized(cleanups) {
+      if (replied.get()) true else {
+        cleanups.add(cleanup)
+        false
+      }
+    }
+    if (runNow) mainHandler.post { runCleanup(cleanup) }
+  }
+
+  fun success(value: Any?) = reply("success") { result.success(value) }
+
+  fun error(code: String, message: String?, details: Any? = null) =
+    reply("error $code: $message") { result.error(code, message, details) }
+
+  fun notImplemented() = reply("notImplemented") { result.notImplemented() }
+
+  private fun reply(description: String, send: () -> Unit) {
+    val toRun = synchronized(cleanups) {
+      if (!replied.compareAndSet(false, true)) {
+        Log.w(logTag, "${call.method}: dropping reply ($description), already replied")
+        return
+      }
+      cleanups.toList().also { cleanups.clear() }
+    }
+    mainHandler.post {
+      toRun.forEach { runCleanup(it) }
+      send()
+    }
+  }
+
+  private fun runCleanup(cleanup: () -> Unit) {
+    try {
+      cleanup()
+    } catch (e: Exception) {
+      Log.e(logTag, "${call.method}: cleanup failed $e")
+    }
+  }
+
+  /**
+   * Extracts an argument's value from the method call, and replies with an error if it is not
    * present.
    */
   fun arg(name: String): String? {
     val v = call.argument<String>(name)
     if (v == null) {
-      result.error("E0", "Missing argument: $name", "The argument $name was not provided")
+      error(ErrorCodes.MISSING_ARGUMENT, "Missing argument: $name", "The argument $name was not provided")
     }
     return v
   }
@@ -76,10 +152,10 @@ class CallContext(val call: MethodCall, val result: Result) {
  */
 class PermissionManager(val boss: Boss) : PluginRegistry.RequestPermissionsResultListener {
 
-  lateinit var callback: (Boolean) -> Unit
+  private val requestCode = 0x4553
 
-  val callbacks = mutableMapOf<Int, (Boolean) -> Unit>()
-  var lastCallbackId = 0
+  /** Callbacks waiting for the outstanding permission request. Only touched on the main thread. */
+  private val pending = mutableListOf<(Boolean) -> Unit>()
 
   /**
    * Required permissions for the current version of the SDK.
@@ -95,20 +171,21 @@ class PermissionManager(val boss: Boss) : PluginRegistry.RequestPermissionsResul
     }
 
   /**
-   * Check permissions are granted and request them otherwise.
+   * Check permissions are granted and request them otherwise. [fCallback] is called exactly once
+   * with whether all permissions are granted.
    */
-  fun ensure(fCallback: (Boolean) -> Unit) {
-    callback = fCallback
-    val toRequest: MutableList<String> = mutableListOf()
-    for (p in permissions) {
-      if (ActivityCompat.checkSelfPermission(boss.platformActivity, p) != PackageManager.PERMISSION_GRANTED) {
-        toRequest.add(p)
-      }
+  fun ensure(activity: Activity, fCallback: (Boolean) -> Unit) {
+    val toRequest = permissions.filter {
+      ActivityCompat.checkSelfPermission(activity, it) != PackageManager.PERMISSION_GRANTED
     }
-    if (toRequest.size > 0) {
-      ActivityCompat.requestPermissions(boss.platformActivity, toRequest.toTypedArray(), 0)
-    } else {
+    if (toRequest.isEmpty()) {
       fCallback(true)
+      return
+    }
+    val requestInFlight = pending.isNotEmpty()
+    pending.add(fCallback)
+    if (!requestInFlight) {
+      ActivityCompat.requestPermissions(activity, toRequest.toTypedArray(), requestCode)
     }
   }
 
@@ -116,10 +193,12 @@ class PermissionManager(val boss: Boss) : PluginRegistry.RequestPermissionsResul
    * Called on permission request result.
    */
   override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray): Boolean {
-    boss.d("permission result")
-    if (this::callback.isInitialized) {
-      callback(true)
-    }
+    if (requestCode != this.requestCode) return false
+    boss.d("permission result ${grantResults.toList()}")
+    val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+    val callbacks = pending.toList()
+    pending.clear()
+    callbacks.forEach { it(granted) }
     return true
   }
 }
@@ -163,7 +242,7 @@ class Boss {
   private val wifiProvisioner: WifiProvisionManager = WifiProvisionManager(this)
 
   private lateinit var platformContext: Context
-  lateinit var platformActivity: Activity
+  private var platformActivity: Activity? = null
 
   val espManager: ESPProvisionManager get() = ESPProvisionManager.getInstance(platformContext)
 
@@ -177,45 +256,87 @@ class Boss {
   }
 
   /**
-   * Connect to a named device with proofOfPossession string, and once connected, execute the
-   * callback.
+   * Connect to a named device with proofOfPossession string, and once connected, execute
+   * [onConnectCallback].
+   *
+   * A failed connection replies `CONNECT_FAILED` to [ctx]. If the device disconnects after the
+   * connection was established and before [ctx] was replied to, [onDisconnected] is called. The
+   * EventBus subscriber is removed when [ctx] is replied to.
    */
-  fun connect(conn: BleConnector, proofOfPossession: String, onConnectCallback: (ESPDevice) -> Unit) {
+  fun connect(
+    ctx: CallContext,
+    conn: BleConnector,
+    proofOfPossession: String,
+    onDisconnected: () -> Unit,
+    onConnectCallback: (ESPDevice) -> Unit
+  ) {
     val esp = espManager.createESPDevice(ESPConstants.TransportType.TRANSPORT_BLE, ESPConstants.SecurityType.SECURITY_1)
-    EventBus.getDefault().register(object {
+    val bus = EventBus.getDefault()
+    val subscriber = object {
+      private var connected = false
+
       @Subscribe(threadMode = ThreadMode.MAIN)
       fun onEvent(event: DeviceConnectionEvent) {
         d("bus event $event ${event.eventType}")
+        if (ctx.isReplied) return
         when (event.eventType) {
           ESPConstants.EVENT_DEVICE_CONNECTED -> {
-            EventBus.getDefault().unregister(this)
+            if (connected) return
+            connected = true
             esp.proofOfPossession = proofOfPossession
             onConnectCallback(esp)
           }
+          ESPConstants.EVENT_DEVICE_CONNECTION_FAILED -> {
+            if (connected) onDisconnected()
+            else ctx.error(ErrorCodes.CONNECT_FAILED, "Failed to connect to ${conn.device.address}")
+          }
+          ESPConstants.EVENT_DEVICE_DISCONNECTED -> {
+            if (connected) onDisconnected()
+            else ctx.error(ErrorCodes.CONNECT_FAILED, "Device ${conn.device.address} disconnected while connecting")
+          }
         }
       }
-    })
+    }
+    bus.register(subscriber)
+    ctx.onDone { if (bus.isRegistered(subscriber)) bus.unregister(subscriber) }
     esp.connectBLEDevice(conn.device, conn.primaryServiceUuid)
   }
 
   fun call(call: MethodCall, result: Result) {
-    permissionManager.ensure(fun(_: Boolean) {
-      val ctx = CallContext(call, result)
-      when (call.method) {
-        platformVersionMethod -> getPlatformVersion(ctx)
-        scanBleMethod -> bleScanner.call(ctx)
-        scanWifiMethod -> wifiScanner.call(ctx)
-        provisionWifiMethod -> wifiProvisioner.call(ctx)
-        else -> result.notImplemented()
+    val ctx = CallContext(call, result)
+    if (call.method == platformVersionMethod) {
+      getPlatformVersion(ctx)
+      return
+    }
+    val activity = platformActivity
+    if (activity == null) {
+      ctx.error(ErrorCodes.NO_ACTIVITY, "Plugin is not attached to an activity")
+      return
+    }
+    permissionManager.ensure(activity) { granted ->
+      if (!granted) {
+        ctx.error(ErrorCodes.PERMISSION_DENIED, "Bluetooth permissions were not granted")
+        return@ensure
       }
-    })
+      try {
+        when (call.method) {
+          scanBleMethod -> bleScanner.call(ctx)
+          scanWifiMethod -> wifiScanner.call(ctx)
+          provisionWifiMethod -> wifiProvisioner.call(ctx)
+          else -> ctx.notImplemented()
+        }
+      } catch (e: Exception) {
+        e("${call.method} failed: $e")
+        ctx.error(ErrorCodes.UNEXPECTED_ERROR, "${call.method} failed: ${e.message}", e.toString())
+      }
+    }
   }
 
   private fun getPlatformVersion(ctx: CallContext) {
-    ctx.result.success("Android ${Build.VERSION.RELEASE}")
+    ctx.success("Android ${Build.VERSION.RELEASE}")
   }
 
-  fun attachActivity(activity: Activity) {
+  fun attachActivity(activity: Activity?) {
     platformActivity = activity
   }
 
@@ -242,22 +363,25 @@ class BleScanManager(boss: Boss) : ActionManager(boss) {
 
     boss.espManager.searchBleEspDevices(prefix, object : BleScanListener {
       override fun scanStartFailed() {
-        TODO("Not yet implemented")
+        boss.e("searchBleEspDevices: scanStartFailed")
+        ctx.error(ErrorCodes.BLE_SCAN_FAILED, "BLE scan could not be started (is Bluetooth on?)")
       }
 
       override fun onPeripheralFound(device: BluetoothDevice?, scanResult: ScanResult?) {
         device ?: return
         scanResult ?: return
-        boss.devices.put(device.name, BleConnector(device, scanResult))
+        val name: String = device.name ?: return
+        boss.devices[name] = BleConnector(device, scanResult)
       }
 
       override fun scanCompleted() {
-        ctx.result.success(ArrayList<String>(boss.devices.keys))
         boss.d("searchBleEspDevices: scanComplete")
+        ctx.success(ArrayList<String>(boss.devices.keys))
       }
 
       override fun onFailure(e: java.lang.Exception?) {
-        TODO("Not yet implemented")
+        boss.e("searchBleEspDevices: onFailure $e")
+        ctx.error(ErrorCodes.BLE_SCAN_FAILED, "BLE scan failed: ${e?.message}", e?.toString())
       }
 
     })
@@ -269,25 +393,35 @@ class WifiScanManager(boss: Boss) : ActionManager(boss) {
   override fun call(ctx: CallContext) {
     val name = ctx.arg("deviceName") ?: return
     val proofOfPossession = ctx.arg("proofOfPossession") ?: return
-    val conn = boss.connector(name) ?: return
+    val conn = boss.connector(name)
+    if (conn == null) {
+      ctx.error(ErrorCodes.DEVICE_NOT_FOUND, "Device $name was not found; scan for BLE devices first")
+      return
+    }
     boss.d("esp connect: start")
-    boss.connect(conn, proofOfPossession) { esp ->
+    boss.connect(ctx, conn, proofOfPossession, onDisconnected = {
+      ctx.error(ErrorCodes.DEVICE_DISCONNECTED, "Device $name disconnected during Wi-Fi scan")
+    }) { esp ->
       boss.d("scanNetworks: start")
       esp.scanNetworks(object : WiFiScanListener {
         override fun onWifiListReceived(wifiList: ArrayList<WiFiAccessPoint>?) {
-          wifiList ?: return
-          wifiList.forEach { boss.networks.add(it.wifiName) }
-          boss.d("scanNetworks: complete ${boss.networks}")
-          Handler(Looper.getMainLooper()).post {
-            ctx.result.success(ArrayList<String>(boss.networks))
+          if (wifiList == null) {
+            boss.e("scanNetworks: null wifi list")
+            ctx.error(ErrorCodes.WIFI_SCAN_FAILED, "WiFi scan failed", "Device returned no Wi-Fi list")
+            esp.disconnectDevice()
+            return
           }
-          boss.d("scanNetworks: complete 2 ${boss.networks}")
+          boss.networks.clear()
+          wifiList.forEach { ap -> ap.wifiName?.let { boss.networks.add(it) } }
+          boss.d("scanNetworks: complete ${boss.networks}")
+          ctx.success(ArrayList<String>(boss.networks))
           esp.disconnectDevice()
         }
 
         override fun onWiFiScanFailed(e: java.lang.Exception?) {
           boss.e("scanNetworks: error $e")
-          ctx.result.error("E1", "WiFi scan failed", "Exception details $e")
+          ctx.error(ErrorCodes.WIFI_SCAN_FAILED, "WiFi scan failed", "Exception details $e")
+          esp.disconnectDevice()
         }
       })
     }
@@ -297,18 +431,33 @@ class WifiScanManager(boss: Boss) : ActionManager(boss) {
 
 class WifiProvisionManager(boss: Boss) : ActionManager(boss) {
   override fun call(ctx: CallContext) {
-    boss.e("provisionWifi ${ctx.call.arguments}")
     val ssid = ctx.arg("ssid") ?: return
     val passphrase = ctx.arg("passphrase") ?: return
     val deviceName = ctx.arg("deviceName") ?: return
     val proofOfPossession = ctx.arg("proofOfPossession") ?: return
-    val conn = boss.connector(deviceName) ?: return
+    boss.d("provisionWifi device=$deviceName ssid=$ssid")
+    val conn = boss.connector(deviceName)
+    if (conn == null) {
+      ctx.error(ErrorCodes.DEVICE_NOT_FOUND, "Device $deviceName was not found; scan for BLE devices first")
+      return
+    }
 
-    boss.connect(conn, proofOfPossession) { esp ->
+    val configApplied = AtomicBoolean(false)
+    boss.connect(ctx, conn, proofOfPossession, onDisconnected = {
+      if (configApplied.get()) {
+        // The device dropped BLE after applying the Wi-Fi config but before it reported a status.
+        // This usually means it joined the network and stopped provisioning, but it is not
+        // confirmed, so report it separately.
+        ctx.error(ErrorCodes.DISCONNECTED_AFTER_APPLY, "Device $deviceName disconnected after applying Wi-Fi config, before reporting status")
+      } else {
+        ctx.error(ErrorCodes.DEVICE_DISCONNECTED, "Device $deviceName disconnected during provisioning")
+      }
+    }) { esp ->
       boss.d("provision: start")
       esp.provision(ssid, passphrase, object : ProvisionListener {
         override fun createSessionFailed(e: java.lang.Exception?) {
-          boss.e("wifiprovision createSessionFailed")
+          boss.e("wifiprovision createSessionFailed $e")
+          ctx.error(ErrorCodes.SESSION_FAILED, "Could not create secure session with $deviceName (wrong proof of possession?)", e?.toString())
         }
 
         override fun wifiConfigSent() {
@@ -316,32 +465,40 @@ class WifiProvisionManager(boss: Boss) : ActionManager(boss) {
         }
 
         override fun wifiConfigFailed(e: java.lang.Exception?) {
-          boss.e("wifiConfiFailed $e")
-          ctx.result.success(false)
+          boss.e("wifiConfigFailed $e")
+          ctx.error(ErrorCodes.PROVISION_FAILED, "Sending Wi-Fi config failed", e?.toString())
         }
 
         override fun wifiConfigApplied() {
           boss.d("wifiConfigApplied")
+          configApplied.set(true)
         }
 
         override fun wifiConfigApplyFailed(e: java.lang.Exception?) {
           boss.e("wifiConfigApplyFailed $e")
-          ctx.result.success(false)
+          ctx.error(ErrorCodes.PROVISION_FAILED, "Applying Wi-Fi config failed", e?.toString())
         }
 
         override fun provisioningFailedFromDevice(failureReason: ESPConstants.ProvisionFailureReason?) {
           boss.e("provisioningFailedFromDevice $failureReason")
-          ctx.result.success(false)
+          when (failureReason) {
+            ESPConstants.ProvisionFailureReason.AUTH_FAILED ->
+              ctx.error(ErrorCodes.AUTH_FAILED, "Wi-Fi authentication failed for \"$ssid\" (wrong password?)", failureReason.name)
+            ESPConstants.ProvisionFailureReason.NETWORK_NOT_FOUND ->
+              ctx.error(ErrorCodes.NETWORK_NOT_FOUND, "Wi-Fi network \"$ssid\" was not found", failureReason.name)
+            else ->
+              ctx.error(ErrorCodes.PROVISION_FAILED, "Device could not join \"$ssid\"", failureReason?.name)
+          }
         }
 
         override fun deviceProvisioningSuccess() {
           boss.d("deviceProvisioningSuccess")
-          ctx.result.success(true)
+          ctx.success(true)
         }
 
         override fun onProvisioningFailed(e: java.lang.Exception?) {
-          boss.e("onProvisioningFailed")
-          ctx.result.success(false)
+          boss.e("onProvisioningFailed $e")
+          ctx.error(ErrorCodes.PROVISION_FAILED, "Provisioning failed", e?.toString())
         }
 
       })
@@ -372,7 +529,8 @@ class FlutterEspBleProvPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
   }
 
   override fun onMethodCall(call: MethodCall, result: Result) {
-    Log.d(logTag, "onMethodCall: ${call.method} ${call.arguments}")
+    // Arguments are not logged: provisionWifi carries the Wi-Fi passphrase.
+    Log.d(logTag, "onMethodCall: ${call.method}")
     boss.call(call, result)
   }
 
@@ -402,7 +560,7 @@ class FlutterEspBleProvPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
   }
 
   private fun init(binding: ActivityPluginBinding) {
-    activityBinding = binding;
+    activityBinding = binding
     binding.addActivityResultListener(this)
     boss.attachBinding(binding)
     boss.attachActivity(binding.activity)
@@ -411,6 +569,7 @@ class FlutterEspBleProvPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
   private fun tearDown(binding: ActivityPluginBinding) {
     binding.removeActivityResultListener(this)
     boss.detachBinding(binding)
-    activityBinding = null;
+    boss.attachActivity(null)
+    activityBinding = null
   }
 }

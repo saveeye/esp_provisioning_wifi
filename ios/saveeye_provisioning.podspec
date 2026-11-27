@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'saveeye_provisioning'
-  s.version          = '0.0.6'
+  s.version          = '0.0.8'
   s.summary          = 'A new Flutter plugin project.'
   s.description      = <<-DESC
 A new Flutter plugin project.
