@@ -122,10 +122,15 @@ private final class BLEProvisionService: ESPBLEDelegate {
         self.reply = reply
     }
 
-    /// Replies to Flutter (once) and drops the delegate reference so this object can be released.
+    /// Replies to Flutter (once), then disconnects the device so it advertises again and a retry
+    /// can find it. The delegate is cleared first so the deliberate disconnect is not reported as
+    /// DEVICE_DISCONNECTED, and so this object can be released.
     private func finish(_ value: Any?) {
         reply(value)
-        device?.bleDelegate = nil
+        guard let device = device else { return }
+        self.device = nil
+        device.bleDelegate = nil
+        device.disconnect()
     }
 
     func searchDevices(prefix: String) {
@@ -148,7 +153,6 @@ private final class BLEProvisionService: ESPBLEDelegate {
                 } else {
                     self.finish(wifiList?.map { $0.ssid } ?? [])
                 }
-                device.disconnect()
             }
         }
     }

@@ -88,8 +88,9 @@ class CallContext(val call: MethodCall, private val result: Result) {
   val isReplied: Boolean get() = replied.get()
 
   /**
-   * Registers [cleanup] to run on the main looper right before the reply is sent. If the call was
-   * already replied to, the cleanup runs immediately (posted to the main looper).
+   * Registers [cleanup] to run on the main looper right after the reply is sent, in registration
+   * order. If the call was already replied to, the cleanup runs immediately (posted to the main
+   * looper).
    */
   fun onDone(cleanup: () -> Unit) {
     val runNow = synchronized(cleanups) {
@@ -117,8 +118,8 @@ class CallContext(val call: MethodCall, private val result: Result) {
       cleanups.toList().also { cleanups.clear() }
     }
     mainHandler.post {
-      toRun.forEach { runCleanup(it) }
       send()
+      toRun.forEach { runCleanup(it) }
     }
   }
 
@@ -261,7 +262,9 @@ class Boss {
    *
    * A failed connection replies `CONNECT_FAILED` to [ctx]. If the device disconnects after the
    * connection was established and before [ctx] was replied to, [onDisconnected] is called. The
-   * EventBus subscriber is removed when [ctx] is replied to.
+   * EventBus subscriber is removed when [ctx] is replied to, and the device is then disconnected
+   * so it advertises again and a retry can find it. The subscriber is removed first so that
+   * deliberate disconnect is not reported as DEVICE_DISCONNECTED.
    */
   fun connect(
     ctx: CallContext,
@@ -299,6 +302,7 @@ class Boss {
     }
     bus.register(subscriber)
     ctx.onDone { if (bus.isRegistered(subscriber)) bus.unregister(subscriber) }
+    ctx.onDone { esp.disconnectDevice() }
     esp.connectBLEDevice(conn.device, conn.primaryServiceUuid)
   }
 
@@ -408,20 +412,17 @@ class WifiScanManager(boss: Boss) : ActionManager(boss) {
           if (wifiList == null) {
             boss.e("scanNetworks: null wifi list")
             ctx.error(ErrorCodes.WIFI_SCAN_FAILED, "WiFi scan failed", "Device returned no Wi-Fi list")
-            esp.disconnectDevice()
             return
           }
           boss.networks.clear()
           wifiList.forEach { ap -> ap.wifiName?.let { boss.networks.add(it) } }
           boss.d("scanNetworks: complete ${boss.networks}")
           ctx.success(ArrayList<String>(boss.networks))
-          esp.disconnectDevice()
         }
 
         override fun onWiFiScanFailed(e: java.lang.Exception?) {
           boss.e("scanNetworks: error $e")
           ctx.error(ErrorCodes.WIFI_SCAN_FAILED, "WiFi scan failed", "Exception details $e")
-          esp.disconnectDevice()
         }
       })
     }
